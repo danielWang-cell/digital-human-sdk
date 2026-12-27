@@ -1,93 +1,103 @@
-# digital-human-sdk
+# Digital Human SDK
 
-# 
+[简体中文](README.zh-CN.md) · [Architecture](ARCHITECTURE.md) · [Validation](docs/validation.md) · [Benchmarks](docs/performance_baseline.md) · [ARM64](docs/ARM.md)
 
-## Getting started
+A Linux C++17 pipeline for animating the mouth of a single portrait from speech. It aligns the face with dlib landmarks, feeds image and Mel tensors into an ncnn Wav2Lip network, blends the generated region into the source image and renders either a video file or a live preview.
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+**Verified scope** · On x86-64 the complete project builds and 25 CTest cases pass, including decoding, feature timing, an untrained ncnn test graph, fallback handling and AVI readback. Fifteen component tests pass on emulated AArch64. No trained weights ship here. Real lip sync, microphone latency, Docker and physical ARM hardware still need validation. The target cadence of 25 frames/s describes the media timeline.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Run without models
 
-## Add your files
+Run all commands from the repository root. This path needs a Linux C++17 toolchain, CMake 3.16+ and a build tool such as Make. It exercises queues, audio buffering, framing, timing and child-process cleanup. CMake adds a separate script test if Python 3, ffmpeg and ffprobe are available. Capture tests use a temporary stand-in and never open a microphone.
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/ee/gitlab-basics/add-file.html#add-a-file-using-the-command-line) or push an existing Git repository with the following command:
-
-```
-cd existing_repo
-git remote add origin http://git.cpptrain.top/digital-human-sdk/digital-human-sdk.git
-git branch -M main
-git push -uf origin main
+```bash
+cmake -S . -B build-lite -DCMAKE_BUILD_TYPE=Release \
+  -DDH_BUILD_SDK=OFF -DBUILD_TESTING=ON -DDH_BUILD_BENCHMARKS=ON
+cmake --build build-lite --parallel 2
+(cd build-lite && ctest -N && ctest --output-on-failure)
+./build-lite/bin/component_benchmark 100
 ```
 
-## Integrate with your tools
+Expect 15 component tests and, where available, one benchmark wrapper test. The executable prints CSV. The lightweight target does not build the SDK or the video applications.
 
-- [ ] [Set up project integrations](http://git.cpptrain.top/digital-human-sdk/digital-human-sdk/-/settings/integrations)
+## Build the SDK
 
-## Collaborate with your team
+Use OpenMP, OpenCV 4 (including video I/O and HighGUI), CPU ncnn, dlib, PortAudio, pkg-config and the FFmpeg development libraries avformat, avcodec, avutil, swresample and swscale. The applications also need ffmpeg with libx264 and AAC. Install Python 3 and ffprobe for the benchmark and CLI checks. The [CPU image recipe](docker/Dockerfile) lists Ubuntu packages and pins ncnn. For custom installations, set CMAKE_PREFIX_PATH and PKG_CONFIG_PATH to the corresponding prefixes.
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/ee/user/project/merge_requests/merge_when_pipeline_succeeds.html)
+To use the optional container, build it from the docker directory and mount the checkout. This recipe was syntax-checked only. Use a native shell with the dependencies above if you already have them.
 
-## Test and Deploy
+```bash
+docker build -t dh-sdk:cpu -f docker/Dockerfile docker
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -v "$PWD:/workspace" -w /workspace dh-sdk:cpu bash
+```
 
-Use the built-in continuous integration in GitLab.
+Run the following in the configured shell. The full suite includes component, media and script checks. Building the historical examples does not execute them.
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/index.html)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=ON -DDH_BUILD_BENCHMARKS=ON
+cmake --build build --parallel 2
+(cd build && ctest -N && ctest --output-on-failure)
+./build/bin/component_benchmark 500
+```
 
-***
+## Supply local assets
 
-# Editing this README
+| Path | Contract |
+|---|---|
+| `face.jpg` | One authorized, front-facing portrait with a visible mouth. Use even width and height for yuv420p. |
+| `voice.wav` | At least 50 ms. Prefer PCM16, mono, 16 kHz. The first audio stream is decoded and resampled for feature extraction. |
+| `models/shape_predictor_68_face_landmarks.dat` | dlib 68-point landmark predictor. |
+| `models/wav2lip/wav2lip.param` and `models/wav2lip/wav2lip.bin` | Matching ncnn model and weights. The flat pair `models/wav2lip.ncnn.param` and `models/wav2lip.ncnn.bin` is also accepted. |
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+The model must expose in0 (16×80×1 Mel), in1 (96×96×6 masked and original BGR) and out0 (96×96×3), in ncnn width × height × channels order. Keep inputs, weights and outputs out of Git.
 
-## Suggestions for a good README
+## Render a file
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+Choose a fresh output path. FFmpeg overwrites an existing destination. The offline application checks submitted and synthesized frame counts before merging the temporary video with audio.
 
-## Name
-Choose a self-explaining name for your project.
+```bash
+mkdir -p out
+./build/bin/digital_human_app ./face.jpg ./voice.wav ./out/avatar.mp4 ./models
+ffprobe -v error -count_frames \
+  -show_entries stream=codec_type,nb_read_frames,duration -of json ./out/avatar.mp4
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+For a one-second 16 kHz WAV, expect 25 submitted and inferred frames, a video stream and an audio stream. Inspect the mouth motion separately. A fallback frame can carry a valid image even when synthesis fails. The stricter benchmark below rejects missing frames and invalid media.
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+## Preview a microphone
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+Use a graphical Linux session with a PulseAudio-compatible source, pactl and an FFmpeg build with Pulse input. The container shell above does not forward audio or a display. Stop with Ctrl+C.
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+```bash
+pactl list short sources
+./build/bin/digital_human_realtime_pulse_app ./face.jpg ./models "$(pactl get-default-source)"
+```
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+Preview may drop old audio and rendered frames under load. It does not save an MP4. The CLI adds a timestamp offset, but preview skips audio-clock waiting.
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+## Measure and troubleshoot
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+The first command uses real weights with constant tensors. The second runs the offline application and checks a fresh MP4. Both require local assets. The single-frame timer covers ncnn extraction only.
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+```bash
+BUILD_DIR="$PWD/build" ./scripts/run_benchmark.sh ./models 50
+BUILD_DIR="$PWD/build" TIMEOUT_S=240 ./scripts/run_e2e_benchmark.sh \
+  ./face.jpg ./voice.wav ./models ./build/e2e
+```
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+| Symptom | First check |
+|---|---|
+| CMake cannot find OpenCV or ncnn | Install the development files and locate OpenCVConfig.cmake or ncnnConfig.cmake. Use a fresh build directory. |
+| Model initialization fails | Check both model files, blob names and the landmark predictor under the same model root. |
+| Empty video, still portrait or nonzero status | Inspect the JSON error, application log, submitted vs. inferred counts, ffprobe and encoder availability. |
+| Illegal instruction | Record the faulting instruction and shared library before rebuilding. See the [ARM64 guide](docs/ARM.md). |
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+CPU, four inference threads, FP32 and disabled sharpening are the defaults. `DH_STATIC_FACE_CACHE=0` disables the offline cache. `DH_DEBUG_IMAGES=1` writes identifiable intermediate images to the working directory and its tmp subdirectory. Leave it off for timing runs. Recompile C++ clients after updating the capture class layout.
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+## Project boundaries
 
-## License
-For open source projects, say how it is licensed.
+The [architecture](ARCHITECTURE.md) traces the active pipeline. MuseTalk, dynamic tracking and the web prototype are outside the verified path. The [source review](docs/review.md) and [15 design questions](docs/design-questions.md) link to the pre-change source. See [contribution rules](Agents.md) and [work items](TODO.md) before sending changes.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+No repository-wide license file was present at the reviewed revision. Confirm permitted use of the code, model weights, portraits and audio before redistribution.
