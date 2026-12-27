@@ -14,7 +14,7 @@
 
 ## 全局锁
 
-当前没有活跃代码锁。领取任务前必须把任务改为 `IN_PROGRESS`，填写 Agent、分支和文件范围。
+领取任务前必须把任务改为 `IN_PROGRESS`，填写 Agent、分支和文件范围。
 
 锁格式：
 
@@ -23,6 +23,19 @@ T-XXX | owner=<name> | branch=<branch> | status=IN_PROGRESS
 files: <具体文件或目录>
 started: <时间>
 ```
+
+## 2026-12-28 · 分支审查与验证
+
+所有条目均在 `feature/sdk-review-validation`，2026-12-28 02:41 Asia/Shanghai 开始。各行文件独占。
+
+| ID | 负责人 | 状态 | 范围 |
+|---|---|---|---|
+| T-201 | lead | IN_PROGRESS | TODO.md, README*.md, ARCHITECTURE.md, docs/{review,validation,performance_baseline,next_stage_status}.md, CMakeLists.txt, test/CMakeLists.txt, test/unit/portable_tests.cpp, test/benchmark/, scripts/run_benchmark.sh, src/main.cpp, src/audio/{audio_process,audio_framer}.cpp, include/audio/audio_framer.h, include/core/timestamp_manager.h, src/model/inference_process.cpp, src/video/render_process.cpp, src/main_realtime_pulse.cpp, examples/{inference_benchmark,audio_process_test}.cpp, src/{CMakeLists.txt,core/pipeline.cpp,audio/{audio_mel_feature_extract,audio_preprocessor}.cpp,model/{model_loader,input_processor,model_inference}.cpp}, include/audio/audio_mel_feature_extract.h, test/integration/{media_tests.cpp,cli_contract.py,pipeline_tests.cpp}, include/{core/pipeline,model/inference_process,model/input_processor,model/model_loader}.h |
+| T-202 | runtime | IN_PROGRESS | src/audio/{audio_buffer,ffmpeg_pulse_capture}.cpp, include/audio/{audio_buffer,ffmpeg_pulse_capture}.h, test/unit/runtime_tests.cpp |
+| T-203 | portability | IN_PROGRESS | docs/ARM.md, cmake/toolchains/, docker/Dockerfile |
+| T-204 | inference | IN_PROGRESS | docs/design-questions.md, 本地面试笔记 |
+| T-205 | runtime | IN_PROGRESS | src/audio/audio_loader.cpp, examples/ffmpeg_audio_test.cpp, test/integration/decoder_tests.cpp |
+| T-206 | inference | IN_PROGRESS | scripts/run_e2e_benchmark.{sh,py}, test/integration/verify_benchmark.py |
 
 ## 已完成
 
