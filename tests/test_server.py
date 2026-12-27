@@ -10,6 +10,13 @@ from fastapi.testclient import TestClient
 
 
 class TaskServiceTest(unittest.TestCase):
+    def setUp(self):
+        from server.auth import requireClient
+        original = service.app.dependency_overrides.copy()
+        service.app.dependency_overrides[requireClient] = lambda: None
+        self.addCleanup(service.app.dependency_overrides.update, original)
+        self.addCleanup(service.app.dependency_overrides.clear)
+
     def testTimeoutPersistsFailureAndPartialOutput(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

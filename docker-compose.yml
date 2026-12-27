@@ -1,5 +1,6 @@
 services:
   api:
+    image: digital-human-api:cloud-foundation
     build:
       context: .
       dockerfile: docker/server.Dockerfile
@@ -8,23 +9,38 @@ services:
       DH_MODELS_DIR: /workspace/models
       DH_SERVER_STATE_DIR: /workspace/.server-state
       DH_TASK_TIMEOUT_S: 300
+      DH_API_TOKEN_FILE: /run/secrets/api_token
+      DH_WORKER_TOKEN_FILE: /run/secrets/worker_token
+      PYTHONDONTWRITEBYTECODE: 1
+    secrets:
+      - api_token
+      - worker_token
     volumes:
-      - .:/workspace
+      - .:/workspace:ro
+      - ${DH_RUNTIME_ROOT:?Set DH_RUNTIME_ROOT}/.docker-build:/workspace/.docker-build:ro
+      - ${DH_RUNTIME_ROOT:?Set DH_RUNTIME_ROOT}/models:/workspace/models:ro
+      - ${DH_RUNTIME_ROOT:?Set DH_RUNTIME_ROOT}/face.jpg:/workspace/face.jpg:ro
+      - ${DH_RUNTIME_ROOT:?Set DH_RUNTIME_ROOT}/test_audio_30s_sync.wav:/workspace/test_audio_30s_sync.wav:ro
       - task-state:/workspace/.server-state
-    expose:
-      - "8000"
-    command: ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "8000"]
-    restart: unless-stopped
-
-  nginx:
-    image: nginx:1.27-alpine
-    depends_on:
-      - api
     ports:
-      - "127.0.0.1:8080:80"
-    volumes:
-      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - "127.0.0.1:8080:8000"
+    command: ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log"]
+    healthcheck:
+      test: ["CMD", "python3", "scripts/check_health.py"]
+      interval: 15s
+      timeout: 8s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
-
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 volumes:
   task-state:
+secrets:
+  api_token:
+    file: ${DH_SECRET_DIR:?Set DH_SECRET_DIR}/api_token
+  worker_token:
+    file: ${DH_SECRET_DIR:?Set DH_SECRET_DIR}/worker_token

@@ -12,10 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from server.remote_tasks import createRemoteRouter
+from server.auth import requireWorker
 
+from server.auth import requireClient
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE_DIR = Path(os.getenv("DH_SERVER_STATE_DIR", ROOT / ".server-state"))
@@ -33,6 +36,10 @@ class TaskRequest(BaseModel):
     sample_id: str = Field(default="default", min_length=1)
 
 
+class TaskQueueFull(RuntimeError):
+    pass
+
+
 class TaskStore:
     def __init__(self, path: Path):
         self.path = path
@@ -44,9 +51,20 @@ class TaskStore:
     def _load(self) -> None:
         if self.path.exists():
             try:
-                self.tasks = json.loads(self.path.read_text())
-            except (OSError, json.JSONDecodeError):
-                self.tasks = {}
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict) or any(
+                        not isinstance(task, dict) or any(
+                            not isinstance(task.get(field), str) or not task[field]
+                            for field in ("task_id", "sample_id", "status", "created_at")) or
+                        task["task_id"] != task_id or
+                        task["status"] not in {"queued", "running", "completed", "failed"} or
+                        (task["status"] == "completed" and
+                         (not isinstance(task.get("output"), str) or not task["output"]))
+                        for task_id, task in loaded.items()):
+                    raise ValueError("invalid task records")
+                self.tasks = loaded
+            except (OSError, ValueError):
+                raise RuntimeError("task state could not be loaded; original file preserved") from None
         for task in self.tasks.values():
             if task.get("status") in {"queued", "running"}:
                 task["status"] = "failed"
@@ -56,11 +74,14 @@ class TaskStore:
 
     def _save(self) -> None:
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.tasks, ensure_ascii=False, indent=2))
+        tmp.write_text(json.dumps(self.tasks, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.path)
 
-    def create(self, sample_id: str) -> dict[str, Any]:
+    def create(self, sample_id: str = "default") -> dict[str, Any]:
         with self.lock:
+            if sum(task.get("status") in {"queued", "running"}
+                   for task in self.tasks.values()) >= 4:
+                raise TaskQueueFull("CPU task queue is full")
             task_id = uuid.uuid4().hex
             task = {"task_id": task_id, "sample_id": sample_id,
                     "status": "queued", "created_at": now()}
@@ -82,7 +103,8 @@ class TaskStore:
 
 store = TaskStore(STATE_DIR / "tasks.json")
 executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="digital-human-task")
-app = FastAPI(title="Digital Human SDK Task Service", version="0.1.0")
+app = FastAPI(title="Digital Human SDK Task Service", version="0.1.0",
+              docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def samples() -> dict[str, dict[str, str]]:
@@ -93,6 +115,37 @@ def samples() -> dict[str, dict[str, str]]:
             "models": str(MODELS_DIR),
         }
     }
+
+
+def resourceChecks(sample: dict[str, str]) -> dict[str, bool]:
+    model_dir = Path(sample["models"])
+    return {
+        "renderer": APP_BINARY.is_file() and os.access(APP_BINARY, os.X_OK),
+        "face": Path(sample["face"]).is_file(),
+        "audio": Path(sample["audio"]).is_file(),
+        "wav2lip_param": (model_dir / "wav2lip.ncnn.param").is_file(),
+        "wav2lip_bin": (model_dir / "wav2lip.ncnn.bin").is_file(),
+        "landmarks": (model_dir / "shape_predictor_68_face_landmarks.dat").is_file(),
+    }
+
+
+def publicMetrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    return {key: publicMetrics(value) if isinstance(value, dict) else value
+            for key, value in metrics.items()
+            if re.fullmatch(r"[a-zA-Z0-9_]+", key) and isinstance(value, (int, float, dict))}
+
+
+def publicTask(task: dict[str, Any]) -> dict[str, Any]:
+    fields = ("task_id", "sample_id", "status", "created_at", "started_at",
+              "finished_at", "return_code")
+    result = {key: task[key] for key in fields if key in task}
+    if "metrics" in task:
+        result["metrics"] = publicMetrics(task["metrics"])
+    if "error" in task:
+        public_errors = {"unknown sample", "task timeout", "renderer exited unsuccessfully",
+                         "service restarted before task completion", "task dispatch failed"}
+        result["error"] = task["error"] if task["error"] in public_errors else "task failed"
+    return result
 
 
 def run_task(task_id: str, sample_id: str) -> None:
@@ -108,6 +161,7 @@ def run_task(task_id: str, sample_id: str) -> None:
     command = [str(APP_BINARY), sample["face"], sample["audio"], str(output), sample["models"]]
     try:
         env = os.environ.copy()
+        env["DLIB_LANDMARK_MODEL"] = str(Path(sample["models"]) / "shape_predictor_68_face_landmarks.dat")
         existing_ld = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = ":".join(
             value for value in (
@@ -117,7 +171,7 @@ def run_task(task_id: str, sample_id: str) -> None:
                 existing_ld,
             ) if value
         )
-        with subprocess.Popen(command, cwd=BUILD_DIR, env=env,
+        with subprocess.Popen(command, cwd=output_dir, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, start_new_session=True) as process:
             try:
@@ -164,37 +218,53 @@ def extract_metrics(log: str) -> dict[str, Any]:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "renderer": str(APP_BINARY), "renderer_present": APP_BINARY.exists()}
+    return {"status": "ok"}
 
 
-@app.get("/api/samples")
+@app.get("/api/ready", dependencies=[Depends(requireClient)])
+def ready() -> JSONResponse:
+    checks = resourceChecks(samples()["default"])
+    available = all(checks.values())
+    return JSONResponse({"ready": available, "checks": checks}, status_code=200 if available else 503)
+
+
+@app.get("/api/samples", dependencies=[Depends(requireClient)])
 def list_samples() -> list[dict[str, Any]]:
     result = []
     for sample_id, value in samples().items():
         result.append({"sample_id": sample_id,
-                       "available": all(Path(value[key]).exists() for key in ("face", "audio", "models")),
-                       "face": value["face"], "audio": value["audio"]})
+                       "available": all(resourceChecks(value).values())})
     return result
 
 
-@app.post("/api/tasks", status_code=202)
+@app.post("/api/tasks", status_code=202, dependencies=[Depends(requireClient)])
 def submit_task(request: TaskRequest) -> dict[str, Any]:
-    if request.sample_id not in samples():
+    sample = samples().get(request.sample_id)
+    if sample is None:
         raise HTTPException(status_code=400, detail="unknown sample_id")
-    task = store.create(request.sample_id)
-    executor.submit(run_task, task["task_id"], request.sample_id)
-    return task
+    if not all(resourceChecks(sample).values()):
+        raise HTTPException(status_code=503, detail="renderer resources unavailable")
+    try:
+        task = store.create(request.sample_id)
+    except TaskQueueFull:
+        raise HTTPException(status_code=429, detail="CPU task queue is full") from None
+    try:
+        executor.submit(run_task, task["task_id"], request.sample_id)
+    except Exception:
+        store.update(task["task_id"], status="failed", error="task dispatch failed", finished_at=now())
+        raise HTTPException(status_code=503, detail="task dispatch unavailable") from None
+    return publicTask(task)
 
 
-@app.get("/api/tasks/{task_id}")
+@app.get("/api/tasks/{task_id}", dependencies=[Depends(requireClient)])
 def task_status(task_id: str) -> dict[str, Any]:
     task = store.get(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="task not found")
-    return task
+    return publicTask(task)
 
 
-@app.get("/api/tasks/{task_id}/result")
+@app.get("/api/tasks/{task_id}/result", dependencies=[Depends(requireClient)])
 def task_result(task_id: str) -> FileResponse:
     task = store.get(task_id)
     if task is None:
@@ -207,9 +277,13 @@ def task_result(task_id: str) -> FileResponse:
     return FileResponse(output, media_type="video/mp4", filename=f"{task_id}.mp4")
 
 
-@app.get("/api/tasks/{task_id}/metrics")
+@app.get("/api/tasks/{task_id}/metrics", dependencies=[Depends(requireClient)])
 def task_metrics(task_id: str) -> dict[str, Any]:
     task = store.get(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="task not found")
-    return {"task_id": task_id, "status": task.get("status"), "metrics": task.get("metrics", {})}
+    return {"task_id": task_id, "status": task.get("status"),
+            "metrics": publicMetrics(task.get("metrics", {}))}
+
+
+app.include_router(createRemoteRouter(STATE_DIR, samples, requireClient, requireWorker))
