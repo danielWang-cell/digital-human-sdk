@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_DIR="${ROOT_DIR}/.docker-build"
+BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/.docker-build}"
 MODEL_DIR="${1:-${ROOT_DIR}/models}"
 ITERATIONS="${2:-50}"
 

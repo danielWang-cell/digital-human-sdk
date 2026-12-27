@@ -18,12 +18,22 @@ target_include_directories(digital_human_core PUBLIC
     ${PROJECT_SOURCE_DIR}/include
 )
 
+# ncnn exports include/ncnn, while the public SDK headers use <ncnn/net.h>.
+get_target_property(_ncnn_includes ncnn INTERFACE_INCLUDE_DIRECTORIES)
+foreach(_inc IN LISTS _ncnn_includes)
+    if(EXISTS "${_inc}/net.h" AND _inc MATCHES "/ncnn/?$")
+        get_filename_component(_root "${_inc}" DIRECTORY)
+        target_include_directories(digital_human_core SYSTEM PUBLIC "${_root}")
+    endif()
+endforeach()
+
 # 链接第三方库
 target_link_libraries(digital_human_core PUBLIC
     ${OpenCV_LIBS}
     ncnn
     PkgConfig::FFMPEG
-    ${PORTAUDIO_LIBRARIES}
+    PkgConfig::PORTAUDIO
+    Threads::Threads
     dlib::dlib
 )
 
