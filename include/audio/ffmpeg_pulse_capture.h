@@ -5,7 +5,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include <cstdio>
 #include <mutex>
 
 namespace DigitalHuman {
@@ -79,14 +78,15 @@ public:
 
     /**
      * @brief 启动采集线程
-     *        内部会启动一个后台线程，在该线程中通过 popen 启动 FFmpeg，并持续从 FFmpeg stdout 读取裸 PCM 数据。
-     * @return true 表示线程启动成功；false 表示启动失败
+     *        以 argv 启动 FFmpeg 子进程，采集线程读取 stdout。执行或设备错误可能异步导致 EOF。
+     * @return true 表示进程和线程已启动。请监测 isRunning() 判断采集是否结束。
      */
     bool start();
 
     /**
      * @brief 停止采集
-     * 会关闭 FFmpeg pipe，并等待后台采集线程退出。
+     * 外部调用会等待正在执行的回调返回并回收采集线程。
+     * 从回调内调用时只请求停止。不得在回调内析构本对象。
      */
     void stop();
 
@@ -95,36 +95,15 @@ public:
     }
 
 private:
-/**
-     * @brief 采集线程主循环
-     * 主要流程：
-     *   1. 拼接 FFmpeg 命令
-     *   2. popen 启动 FFmpeg
-     *   3. 按 chunk_samples_ 读取 s16le PCM
-     *   4. int16 转 float
-     *   5. 计算 pts_ms
-     *   6. 调用 callback_
-     */
-    void captureLoop();
+    void captureLoop(int read_fd);
 
-private:
     std::string source_name_;
-    int sample_rate_ = 16000;
-    int chunk_samples_ = 512;    // 每次从 FFmpeg pipe 中读取的采样点数
-
+    int sample_rate_;
+    int chunk_samples_;
     PcmCallback callback_;
-
-    std::atomic<bool> running_{false}; 
-    std::mutex pipe_mtx_;
-    std::thread worker_;        // 后台采集线程
-
-    /**
-     * @brief FFmpeg 子进程 stdout pipe
-     * popen 返回的 FILE*
-     *   pipe_ 只在 captureLoop 所在线程中读取
-     *   stop() 中会调用 pclose(pipe_) 以结束子进程
-     */
-    FILE* pipe_ = nullptr;
+    std::atomic<bool> running_{false};
+    std::mutex lifecycle_mtx_;
+    std::thread worker_;
 };
 
 } // namespace Audio

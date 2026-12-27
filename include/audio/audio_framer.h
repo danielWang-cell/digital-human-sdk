@@ -39,8 +39,8 @@ public:
 
     AudioFramer(AudioFramer&&) noexcept;
     AudioFramer& operator=(AudioFramer&&) noexcept;
-    AudioFramer(const AudioFramer&);
-    AudioFramer& operator=(const AudioFramer&);
+    AudioFramer(const AudioFramer&) = delete;
+    AudioFramer& operator=(const AudioFramer&) = delete;
 
     /**
      * @brief 分帧处理

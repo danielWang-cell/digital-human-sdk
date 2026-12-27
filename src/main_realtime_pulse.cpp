@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
 
     auto last_log = std::chrono::steady_clock::now();
 
-    while (g_running.load() && pipeline.isHealthy()) {
+    while (g_running.load() && pipeline.isHealthy() && mic_capture.isRunning()) {
         auto now = std::chrono::steady_clock::now();
 
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_log).count() > 1000) {
@@ -144,6 +144,7 @@ int main(int argc, char** argv) {
 
     std::cout << "\n[Realtime] stopping...\n";
 
+    const bool capture_failed = g_running.load() && !mic_capture.isRunning();
     mic_capture.stop();
 
     audio_processor.markInputFinished();
@@ -153,5 +154,5 @@ int main(int argc, char** argv) {
     pipeline.stop();
 
     std::cout << "[Realtime] done.\n";
-    return 0;
+    return capture_failed ? 1 : 0;
 }

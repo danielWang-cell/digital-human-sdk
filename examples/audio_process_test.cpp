@@ -4,7 +4,7 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
-#include <cassert>
+
 
 #include "audio/audio_process.h"
 
@@ -29,6 +29,7 @@ int main() {
     std::cout << "========== 开始测试 AudioProcessor ==========" << std::endl;
 
     const int SAMPLE_RATE = 16000;
+    std::atomic<bool> valid{true};
     std::atomic<int> callback_count{0};
     std::atomic<double> last_pts{-1.0};
 
@@ -38,9 +39,9 @@ int main() {
         callback_count++;
         last_pts = pts_ms;
         
-        // 检查提取出的特征向量大小是否为 80（对应 n_mels = 80）
-        assert(mel_feature.size() == 80 && "Mel feature size must be 80!");
-        
+        if (mel_feature.size() != 80 * 16 || pts_ms != (callback_count.load() - 1) * 40.0)
+            valid.store(false);
+
         // 打印部分日志以确认进度，避免日志刷屏，每 20 帧打印一次
         if (callback_count % 20 == 0) {
             std::cout << "[Test Callback] 成功接收第 " << callback_count 
@@ -53,8 +54,7 @@ int main() {
 
     // 3. 启动后台线程
     std::cout << "[Test] 正在启动音频处理线程..." << std::endl;
-    bool started = processor.start();
-    assert(started && "Processor should start successfully!");
+    if (!processor.start()) return 1;
 
     // 4. 生成 1 秒钟的 440Hz 标准测试音频 (16000 个采样点)
     std::vector<float> full_pcm_data;
@@ -80,29 +80,13 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
-    // 6. 等待后台线程处理完所有积压的数据
-    std::cout << "[Test] 数据推送完毕，等待队列消费..." << std::endl;
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
-    // 7. 停止后台线程
-    std::cout << "[Test] 正在停止音频处理线程..." << std::endl;
+    processor.markInputFinished();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!processor.isDrained() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const bool drained = processor.isDrained();
     processor.stop();
-
-    // 8. 验证结果正确性
-    int total_frames = callback_count.load();
-    std::cout << "\n========== 测试结果汇总 ==========" << std::endl;
-    std::cout << "总共提取了 " << total_frames << " 帧 Mel 特征。" << std::endl;
-    std::cout << "最后一帧时间戳: " << last_pts.load() << " ms" << std::endl;
-
-    /*
-     * 理论计算：
-     * 1 秒的数据 = 1000ms
-     * 帧长 25ms，帧移 10ms
-     * 提取的帧数 = (1000 - 25) / 10 + 1 = 98 帧 (大约)
-     */
-    assert(total_frames > 90 && total_frames < 105 && "Total frames should be around 98!");
-    
-    std::cout << "\033[32m[Success] AudioProcessor 模块全部功能测试通过！\033[0m" << std::endl;
-
-    return 0;
+    std::cout << "frames=" << callback_count << " last_pts_ms=" << last_pts << std::endl;
+    return drained && valid && callback_count == 25 && last_pts == 960.0 ? 0 : 1;
 }

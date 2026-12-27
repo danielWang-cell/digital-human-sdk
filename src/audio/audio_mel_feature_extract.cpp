@@ -139,8 +139,6 @@ MelFeatureExtractor::~MelFeatureExtractor() = default;
 MelFeatureExtractor::MelFeatureExtractor(MelFeatureExtractor&&) noexcept = default;
 MelFeatureExtractor& MelFeatureExtractor::operator=(MelFeatureExtractor&&) noexcept = default;
 
-MelFeatureExtractor::MelFeatureExtractor(const MelFeatureExtractor&) = delete;
-MelFeatureExtractor& MelFeatureExtractor::operator=(const MelFeatureExtractor&)  = delete;
 
 // 单次提取函数
 cv::Mat MelFeatureExtractor::extract(const std::vector<float>& pcm_frame) {

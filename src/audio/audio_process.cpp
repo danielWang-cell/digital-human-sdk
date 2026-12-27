@@ -53,13 +53,13 @@ struct AudioProcessor::Impl {
     std::atomic<bool> input_finished_{false};
 
     // 尾部 flush 是否已经执行过，防止重复补帧
-    bool tail_flushed_ = false;
+    std::atomic<bool> tail_flushed_{false};
 
     // 累计输入音频采样点数，用于精确计算目标视频的帧数
     int64_t total_input_samples_ = 0;
 
     // 实时模式变量
-    bool realtime_mode_ = false;
+    std::atomic<bool> realtime_mode_{false};
     size_t realtime_max_queue_blocks_ = 20;
 
     Impl(AudioProcessor::FeatureCallback cb, int sr)
@@ -232,6 +232,7 @@ struct AudioProcessor::Impl {
         }
 
         if (mel_frame_buffer_.empty() || total_input_samples_ <= 0) {
+            tail_flushed_ = true; // EOF before the first full window still completes the stream.
             std::cout << "[AudioProcessor] Flush skipped: empty mel buffer or no input samples."
                     << std::endl;
             return;
@@ -242,8 +243,9 @@ struct AudioProcessor::Impl {
         double audio_duration_ms =
             static_cast<double>(total_input_samples_) / sample_rate_ * 1000.0;
 
-        int target_total_video_frames =
-            static_cast<int>(std::ceil(audio_duration_ms / video_frame_ms));
+        // Exact ceiling at 25 fps. Floating-point milliseconds can add a frame at 16.12 s.
+        const int target_total_video_frames =
+            static_cast<int>((total_input_samples_ * 25 + sample_rate_ - 1) / sample_rate_);
 
         int current_buffer_head_idx =
             total_mel_frames_ - static_cast<int>(mel_frame_buffer_.size());
@@ -297,6 +299,8 @@ struct AudioProcessor::Impl {
     }
     
     void processLoop() {
+        int debug_mel_count = 0;
+        unsigned status_count = 0;
         while (is_running_.load(std::memory_order_acquire)) {
             std::vector<RawAudioBlock> blocks_to_process;
             {
@@ -374,7 +378,6 @@ struct AudioProcessor::Impl {
                                     break;
                                 }
 
-                                static int debug_mel_count = 0;
                                 if (debug_mel_count < 10) {
                                     auto minmax = std::minmax_element(wav2lip_chunk.begin(), wav2lip_chunk.end());
                                     double sum = 0.0;
@@ -434,11 +437,15 @@ struct AudioProcessor::Impl {
             }
 
 
-            static int status_count = 0;
             if (++status_count % 100 == 0) {
+                size_t queued;
+                {
+                    std::lock_guard<std::mutex> lock(mtx_);
+                    queued = input_queue_.size();
+                }
                 std::cout << "[AudioProcessor] status. "
                         << "input_finished=" << input_finished_.load()
-                        << ", input_queue=" << input_queue_.size()
+                        << ", input_queue=" << queued
                         << ", pcm_cache=" << pcm_stream_cache_.size()
                         << ", mel_buffer=" << mel_frame_buffer_.size()
                         << ", total_input_samples=" << total_input_samples_

@@ -28,8 +28,8 @@ public:
     
     ~MelFeatureExtractor();
 
-    MelFeatureExtractor(const MelFeatureExtractor&);
-    MelFeatureExtractor& operator=(const MelFeatureExtractor&);
+    MelFeatureExtractor(const MelFeatureExtractor&) = delete;
+    MelFeatureExtractor& operator=(const MelFeatureExtractor&) = delete;
 
     MelFeatureExtractor(MelFeatureExtractor&&) noexcept;
     MelFeatureExtractor& operator=(MelFeatureExtractor&&) noexcept;
@@ -37,7 +37,7 @@ public:
     /**
      * @brief 提取单帧音频的梅尔特性
      * @param pcm_frame 加窗后的音频帧数据，长度应该 ≤ n_fft
-     * @return cv::Mat 1*80的行向量 CV_32F, 范围[0.0, 1.0]
+     * @return cv::Mat 1*80的行向量 CV_32F, 范围[-4.0, 4.0]
      */
     cv::Mat extract(const std::vector<float>& pcm_frame);
 

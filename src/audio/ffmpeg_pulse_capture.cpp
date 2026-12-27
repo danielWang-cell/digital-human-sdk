@@ -1,189 +1,172 @@
-#include <array>
-#include <cerrno>
-#include <cstdio>
-#include <cstring>
-#include <iostream>
-#include <sstream>
-#include <cmath>
-
 #include "audio/ffmpeg_pulse_capture.h"
 
-namespace DigitalHuman {
-namespace Audio {
-    
-    FFmpegPulseCapture::FFmpegPulseCapture( const std::string& source_name,
-                                            int sample_rates,
-                                            int chunk_samples,
-                                            PcmCallback cb)
-            : source_name_(source_name),
-            sample_rate_(sample_rates),
-            chunk_samples_(chunk_samples),
-            callback_(std::move(cb)){}
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <utility>
 
-    FFmpegPulseCapture::~FFmpegPulseCapture() {
-        stop();
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace DigitalHuman::Audio {
+namespace {
+
+// Called from a PCM callback, stop() can request cancellation but cannot join itself.
+thread_local FFmpegPulseCapture* current_capture = nullptr;
+
+// The worker owns the read end and child together. A failed thread launch
+// destroys this same object in the caller, so no second close path is needed.
+struct CaptureChild {
+    int read_fd = -1;
+    pid_t pid = -1;
+
+    CaptureChild() = default;
+    CaptureChild(const CaptureChild&) = delete;
+    CaptureChild& operator=(const CaptureChild&) = delete;
+
+    int launch(const std::string& source, int rate) {
+        std::vector<std::string> args{
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
+            "-f", "pulse", "-i", source, "-af", "volume=-4dB", "-ar",
+            std::to_string(rate), "-ac", "1", "-f", "s16le", "-"
+        };
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        argv.push_back(nullptr);
+
+        int ends[2];
+        if (pipe2(ends, O_CLOEXEC) < 0) return errno;
+        read_fd = ends[0];
+        posix_spawn_file_actions_t actions;
+        int rc = posix_spawn_file_actions_init(&actions);
+        if (!rc) {
+            // Both original ends are close-on-exec. Only stdout survives.
+            rc = posix_spawn_file_actions_adddup2(&actions, ends[1], STDOUT_FILENO);
+            if (!rc) {
+                pid_t child;
+                rc = posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ);
+                if (!rc) pid = child;
+            }
+            posix_spawn_file_actions_destroy(&actions);
+        }
+        close(ends[1]);
+        return rc;
     }
 
-    bool FFmpegPulseCapture::start() {
-        if (running_.load(std::memory_order_acquire)) {
-            return true;            
-        }
-
-        running_.store(true, std::memory_order_release);
-
-        // 启动后台线程，这里不能再主线程中读取 FFmpeg pipe，否则会阻塞主流程
-        worker_ = std::thread(&FFmpegPulseCapture::captureLoop, this);
-
-        std::cout << "[FFmpegPulseCapture] started. source=" << source_name_
-              << ", sr=" << sample_rate_
-              << ", chunk_samples=" << chunk_samples_
-              << std::endl;
-
-        return true;
+    bool reap(int options) const {
+        pid_t result;
+        do {
+            result = waitpid(pid, nullptr, options);
+        } while (result < 0 && errno == EINTR);
+        return result != 0;
     }
 
-    void FFmpegPulseCapture::stop() {
-        if (!running_.exchange(false, std::memory_order_acq_rel)) {
-            return;
+    ~CaptureChild() {
+        if (read_fd >= 0) close(read_fd);
+        if (pid <= 0 || reap(WNOHANG)) return;
+        kill(pid, SIGTERM);
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (reap(WNOHANG)) return;
         }
+        kill(pid, SIGKILL);
+        reap(0);
+    }
+};
 
-        FILE* local_pipe = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(pipe_mtx_);
-            local_pipe = pipe_;
-            pipe_ = nullptr;
-        }
-        // 这里直接 pclose(pipe_)原因是 captureLoop 可能正在 fread() 等待FFmpeg 输出数据，此时 pclose 可以关闭 pipe，使 fread返回，从而让线程退出
-        // ruguo  captureLoop 已经退出，则会将pipe_置空，所以在这里需要空校验
-        if (local_pipe) {
-            pclose(local_pipe);
-        }
+} // namespace
 
-        if (worker_.joinable()) {
-            worker_.join();
-        }
+FFmpegPulseCapture::FFmpegPulseCapture(const std::string& source_name, int sample_rate,
+                                       int chunk_samples, PcmCallback cb)
+    : source_name_(source_name), sample_rate_(sample_rate),
+      chunk_samples_(chunk_samples), callback_(std::move(cb)) {}
 
-        std::cout << "[FFmpegPulseCapture] stopped." << std::endl;
+FFmpegPulseCapture::~FFmpegPulseCapture() { stop(); }
+
+bool FFmpegPulseCapture::start() {
+    if (current_capture == this) return running_.load();
+    std::lock_guard<std::mutex> lock(lifecycle_mtx_);
+    if (running_.load()) return true;
+    if (worker_.joinable()) worker_.join(); // Natural EOF on the previous run.
+    if (sample_rate_ <= 0 || chunk_samples_ <= 0 || source_name_.find('\0') != std::string::npos) {
+        return false;
     }
 
-    void FFmpegPulseCapture::captureLoop() {
-        std::ostringstream cmd;
-
-        cmd << "ffmpeg -hide_banner -loglevel warning "
-            << "-f pulse "                                      // 设置输入设备类型为 PulseAudio
-            << "-i " << source_name_ << " "                     // 指定 PulseAudio 为输入源，这里是 RDFSource
-            << "-af volume=-4dB "                               // 对输入音频做衰减
-            << "-ar " << sample_rate_ << " "                    // 重采样到 16000 HZ
-            << "-ac 1 "                                         // 转成单声道
-            << "-f s16le - "                                    // 输出裸 PCM，格式为 signed 16-bit little-endian , - 表示输出到 stdout
-            << "2>/tmp/ffmpeg_pulse_capture.log";               // 把 FFmpeg 日志写到文件中，
-
-        std::cout << "[FFmpegPulseCapture] command: " << cmd.str() << std::endl;
-
-        // 以只读的方式启动FFmpeg子进程
-        FILE* local_pipe = popen(cmd.str().c_str(), "r");
-        if (!local_pipe) {
-            std::cerr << "[FFmpegPulseCapture] popen failed: "
-                    << std::strerror(errno) << std::endl;
-            running_.store(false, std::memory_order_release);
-            return;
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(pipe_mtx_);
-            pipe_ = local_pipe;
-        }
-
-        const size_t bytes_per_samples = sizeof(int16_t);
-        const size_t target_read_bytes = static_cast<size_t>(chunk_samples_) * bytes_per_samples;
-
-        std::vector<int16_t> pcm16(chunk_samples_);
-        std::vector<float> pcm_float(chunk_samples_);
-
-        // 构造连续音频时间轴
-        int64_t total_samples = 0;
-
-        while (running_.load(std::memory_order_acquire)) {
-             /**
-             * 从 FFmpeg stdout 中读取一块 PCM
-             * 理想情况下，每次读到：
-             *   chunk_samples_ * sizeof(int16_t)
-             * 但 pipe 读取可能返回不足一个完整 chunk 的字节数，所以下面根据实际 n 计算 samples_read。
-             */
-            size_t n = fread(pcm16.data(), 1, target_read_bytes, pipe_);
-
-            if (n == 0) {
-                if (feof(pipe_)) {
-                    std::cerr << "[FFmpegPulseCapture] ffmpeg pipe EOF." << std::endl;
-                    break;
-                }
-
-                if (ferror(pipe_)) {
-                    std::cerr << "[FFmpegPulseCapture] pipe read error." << std::endl;
-                    break;
-                }
-
-                continue;
-            }
-
-            size_t samples_read = n / bytes_per_samples;
-            if (samples_read == 0) {
-                continue;
-            }
-
-            /**
-             * 如果 fread 返回了不足 chunk_samples_ 的数据， pcm_float 的长度也应该和实际的 samples_read保持一致
-             */
-            pcm_float.resize(samples_read);
-
-            //  int16 PCM 转 float PCM
-            for (size_t i = 0; i  < samples_read; ++i) {
-                pcm_float[i] = static_cast<float>(pcm16[i]) / 32768.0f;
-            }
-
-            // 当前的 PCM 块的起始时间戳
-            // 先用 total_samples 计算当前块的起始 PTS， 再把 samples_read 累加进去
-            double pts_ms = static_cast<double>(total_samples) / static_cast<double>(sample_rate_) * 1000.0;
-
-            total_samples += static_cast<int64_t>(samples_read);
-
-
-            // 调试部分
-#if 0
-            static int rms_count = 0;
-            if (rms_count++ % 30 == 0) {
-                double sum = 0.0;
-                for (float v : pcm_float) {
-                    sum += v * v;
-                }
-                double rms = std::sqrt(sum / pcm_float.size());
-                std::cout << "[FFmpegPulseCapture] rms=" << rms
-                        << ", pts=" << pts_ms
-                        << ", samples=" << samples_read
-                        << std::endl;
-            } 
-#endif
-            if (callback_) {
-                callback_(pcm_float, pts_ms);
-            }
-        }
-
-        // 退出，这里是 FFmpeg 子进程自己结束，负责 pclose
-         {
-            std::lock_guard<std::mutex> lock(pipe_mtx_);
-            if (pipe_ == local_pipe) {
-                pipe_ = nullptr;
-            }
-        }
-
-        if (local_pipe) {
-            pclose(local_pipe);
-        }
-        running_.store(false, std::memory_order_release);
-
-        std::cout << "[FFmpegPulseCapture] captureLoop exit." << std::endl;
-
+    auto child = std::make_unique<CaptureChild>();
+    if (int rc = child->launch(source_name_, sample_rate_)) {
+        std::fprintf(stderr, "[FFmpegPulseCapture] launch: %s\n", std::strerror(rc));
+        return false;
     }
+    running_.store(true);
+    try {
+        worker_ = std::thread([this, child = std::move(child)]() mutable {
+            current_capture = this;
+            try {
+                captureLoop(child->read_fd);
+            } catch (...) {
+                std::fprintf(stderr, "[FFmpegPulseCapture] capture or callback failed\n");
+            }
+            child.reset();
+            current_capture = nullptr;
+            running_.store(false);
+        });
+    } catch (const std::exception& e) {
+        running_.store(false);
+        std::fprintf(stderr, "[FFmpegPulseCapture] worker: %s\n", e.what());
+        return false;
+    }
+    return true;
+}
 
-} // namespace Audio
-} // namespace DigitalHuman
+void FFmpegPulseCapture::stop() {
+    if (current_capture == this) {
+        running_.store(false);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(lifecycle_mtx_);
+    running_.store(false);
+    if (worker_.joinable()) worker_.join();
+}
+
+void FFmpegPulseCapture::captureLoop(int read_fd) {
+    std::vector<unsigned char> bytes(static_cast<size_t>(chunk_samples_) * 2);
+    std::vector<float> samples(chunk_samples_);
+    uint64_t total_samples = 0;
+    size_t used = 0;
+    pollfd input{read_fd, POLLIN, 0};
+
+    while (running_.load()) {
+        const int ready = poll(&input, 1, 50);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (input.revents & POLLNVAL)) break;
+        if (!ready) continue;
+
+        // A read may split a signed 16-bit sample. Keep the partial bytes
+        // until a whole chunk is available, or emit the final samples on EOF.
+        const ssize_t count = read(read_fd, bytes.data() + used, bytes.size() - used);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0 || !running_.load()) break;
+        used += static_cast<size_t>(count);
+        if (count && used < bytes.size()) continue;
+        if (used < 2) break;
+        samples.resize(used / 2);
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const int bits = bytes[2 * i] | (bytes[2 * i + 1] << 8);
+            samples[i] = static_cast<float>(bits >= 32768 ? bits - 65536 : bits) / 32768.0f;
+        }
+        const double pts_ms = static_cast<double>(total_samples) * 1000.0 / sample_rate_;
+        if (callback_) callback_(samples, pts_ms);
+        total_samples += samples.size();
+        used = 0;
+        if (!count) break;
+    }
+}
+
+} // namespace DigitalHuman::Audio

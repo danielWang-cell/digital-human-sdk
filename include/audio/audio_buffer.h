@@ -27,6 +27,7 @@ public:
     /**
      * @brief 构造函数
      * @param capacity_samples 缓冲区容量 (采样点数)
+     * @throws std::invalid_argument 容量为零
      */
     explicit AudioBuffer(size_t capacity_samples);
     ~AudioBuffer();
@@ -50,12 +51,13 @@ public:
      * @param out_data 输出容器 
      * @param min_samples 期望读取的样本数
      * @param timeout_ms 超时时间 ，0 表示一直等待，-1 表示非阻塞立即返回
-     * @return 是否成功读取到了 min_samples 个数据
+     * @return 是否成功读取到了 min_samples 个数据。超过总容量时立即返回 false
      */
     bool pull(std::vector<float>& out_data, size_t min_samples, int timeout_ms = 0);
 
     /**
-     * @brief 设置溢出/异常回调
+     * @brief 写入决策完成后在锁外调用告警回调，允许查询 size() 等状态。
+     * 多生产者可并发调用回调。替换回调不取消已开始的通知。
      */
     void setWarningCallback(WarningCallback cb);
 
@@ -65,7 +67,7 @@ public:
     size_t size() const;      // 当前现有数据量
     size_t capacity() const;  // 总容量
     float occupancy() const;  // 占用率 
-    void clear();             // 清空
+    void clear();             // 清空并唤醒等待空间的写者
 
 private:
     struct Impl;

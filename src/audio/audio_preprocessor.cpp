@@ -86,7 +86,8 @@ struct AudioPreprocessor::Impl {
 
         // VAD 参数
         const int frame_ms = 20; // 20ms 一帧
-        const int frame_size = sample_rate * frame_ms / 1000;
+        if (sample_rate < 50) return segments; // Zero samples per window cannot advance.
+        const size_t frame_size = static_cast<size_t>(sample_rate) * frame_ms / 1000;
         const size_t total_samples = pcm_data.size();
         
         // 动态阈值计算

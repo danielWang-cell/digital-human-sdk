@@ -1,119 +1,90 @@
+#include <cerrno>
 #include <iostream>
-#include <string>
-#include <vector>
 
 extern "C" {
-#include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
-#include <libavutil/avutil.h>
-#include <libswresample/swresample.h>
+#include <libavformat/avformat.h>
 }
 
-int main(int argc, char* argv[]) {
-    std::cout << "=== Digital Human SDK: FFmpeg Audio Test ===" << std::endl;
+namespace {
 
-    if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " <audio_file_path>" << std::endl;
-        return -1;
+// A decoder diagnostic: inspect the first ten frames before any resampling.
+struct AudioProbe {
+    AVFormatContext* format = nullptr;
+    AVCodecContext* codec = nullptr;
+    AVPacket* packet = nullptr;
+    AVFrame* frame = nullptr;
+    int frames = 0;
+    static constexpr int limit = 10;
+
+    AudioProbe() = default;
+    AudioProbe(const AudioProbe&) = delete;
+    AudioProbe& operator=(const AudioProbe&) = delete;
+
+    ~AudioProbe() {
+        av_frame_free(&frame);
+        av_packet_free(&packet);
+        avcodec_free_context(&codec);
+        avformat_close_input(&format);
     }
 
-    const char* filename = argv[1];
-    
-    // 1. 打开输入文件
-    AVFormatContext* format_ctx = nullptr;
-    if (avformat_open_input(&format_ctx, filename, nullptr, nullptr) < 0) {
-        std::cerr << "[Error] Could not open file: " << filename << std::endl;
-        return -1;
-    }
-    std::cout << "[Success] File opened. Duration: " << format_ctx->duration / AV_TIME_BASE << " seconds" << std::endl;
-
-    if (avformat_find_stream_info(format_ctx, nullptr) < 0) {
-        std::cerr << "[Error] Could not find stream info" << std::endl;
-        avformat_close_input(&format_ctx);
-        return -1;
-    }
-
-    // 2. 查找音频流
-    int audio_stream_idx = -1;
-    for (unsigned int i = 0; i < format_ctx->nb_streams; i++) {
-        if (format_ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-            audio_stream_idx = i;
-            break;
+    bool inspect(const AVPacket* input) {
+        if (avcodec_send_packet(codec, input) < 0) return false;
+        while (frames < limit) {
+            const int rc = avcodec_receive_frame(codec, frame);
+            if (rc == AVERROR(EAGAIN)) return input != nullptr;
+            if (rc == AVERROR_EOF) return input == nullptr;
+            if (rc < 0 || (frame->flags & AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags)
+                return false;
+            std::cout << "Frame " << ++frames << ": samples=" << frame->nb_samples
+                      << ", pts=" << frame->pts << '\n';
         }
+        return true;
     }
 
-    if (audio_stream_idx == -1) {
-        std::cerr << "[Error] No audio stream found!" << std::endl;
-        avformat_close_input(&format_ctx);
-        return -1;
-    }
-    std::cout << "[Success] Found audio stream at index: " << audio_stream_idx << std::endl;
-
-    // 3. 初始化解码器
-    AVCodecParameters* codec_params = format_ctx->streams[audio_stream_idx]->codecpar;
-    const AVCodec* codec = avcodec_find_decoder(codec_params->codec_id);
-    if (!codec) {
-        std::cerr << "[Error] Decoder not found!" << std::endl;
-        return -1;
-    }
-
-    AVCodecContext* codec_ctx = avcodec_alloc_context3(codec);
-    avcodec_parameters_to_context(codec_ctx, codec_params);
-
-    if (avcodec_open2(codec_ctx, codec, nullptr) < 0) {
-        std::cerr << "[Error] Could not open codec" << std::endl;
-        return -1;
-    }
-    std::cout << "[Success] Decoder initialized: " << codec->name << std::endl;
-    std::cout << "   -> Sample Rate: " << codec_ctx->sample_rate << " Hz" << std::endl;
-    
-    // 使用兼容 FFmpeg 4.x 的写法
-    std::cout << "   -> Channels: " << codec_ctx->channels << std::endl;
-
-    // 4. 解码循环
-    AVPacket* packet = av_packet_alloc();
-    AVFrame* frame = av_frame_alloc();
-    
-    int frame_count = 0;
-    int max_frames_to_decode = 10;
-
-    std::cout << "\n--- Start Decoding (First 10 frames) ---" << std::endl;
-
-    while (av_read_frame(format_ctx, packet) >= 0) {
-        if (packet->stream_index == audio_stream_idx) {
-            int ret = avcodec_send_packet(codec_ctx, packet);
-            if (ret < 0) {
-                std::cerr << "Error sending packet" << std::endl;
-                break;
-            }
-
-            while (ret >= 0) {
-                ret = avcodec_receive_frame(codec_ctx, frame);
-                if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-                    break;
-                } else if (ret < 0) {
-                    std::cerr << "Error decoding frame" << std::endl;
-                    break;
-                }
-
-                frame_count++;
-                if (frame_count <= max_frames_to_decode) {
-                    std::cout << "Frame " << frame_count 
-                              << ": samples=" << frame->nb_samples 
-                              << ", pts=" << frame->pts << std::endl;
-                }
-            }
+    bool run(const char* path) {
+        if (avformat_open_input(&format, path, nullptr, nullptr) < 0 ||
+            avformat_find_stream_info(format, nullptr) < 0) return false;
+        const int index = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+        if (index < 0) return false;
+        auto* params = format->streams[index]->codecpar;
+        auto* decoder = avcodec_find_decoder(params->codec_id);
+        if (!decoder) return false;
+        codec = avcodec_alloc_context3(decoder);
+        if (!codec || avcodec_parameters_to_context(codec, params) < 0 ||
+            avcodec_open2(codec, decoder, nullptr) < 0) return false;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+        const int channels = codec->ch_layout.nb_channels;
+#else
+        const int channels = codec->channels;
+#endif
+        std::cout << "Stream " << index << ", " << decoder->name << ", "
+                  << codec->sample_rate << " Hz, channels=" << channels << '\n';
+        packet = av_packet_alloc();
+        frame = av_frame_alloc();
+        if (!packet || !frame) return false;
+        while (frames < limit) {
+            const int rc = av_read_frame(format, packet);
+            if (rc == AVERROR_EOF) return inspect(nullptr) && frames > 0;
+            if (rc < 0) return false;
+            if (packet->stream_index == index &&
+                ((packet->flags & AV_PKT_FLAG_CORRUPT) || !inspect(packet))) return false;
+            av_packet_unref(packet);
         }
-        av_packet_unref(packet);
-        if (frame_count >= max_frames_to_decode) break;
+        return true;
     }
+};
 
-    // 5. 释放资源
-    av_frame_free(&frame);
-    av_packet_free(&packet);
-    avcodec_free_context(&codec_ctx);
-    avformat_close_input(&format_ctx);
+} // namespace
 
-    std::cout << "\n=== Test Finished Successfully ===" << std::endl;
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        std::cerr << "Usage: " << argv[0] << " <audio_file_path>\n";
+        return 2;
+    }
+    if (!AudioProbe{}.run(argv[1])) {
+        std::cerr << "Unable to decode an audio preview from " << argv[1] << '\n';
+        return 1;
+    }
     return 0;
 }

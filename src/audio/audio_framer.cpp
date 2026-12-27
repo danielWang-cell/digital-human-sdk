@@ -114,8 +114,6 @@ AudioFramer::~AudioFramer() = default;
 
 AudioFramer::AudioFramer(AudioFramer&&) noexcept = default;
 AudioFramer& AudioFramer::operator=(AudioFramer&&) noexcept = default;
-AudioFramer::AudioFramer(const AudioFramer&) = delete;
-AudioFramer& AudioFramer::operator=(const AudioFramer&) = delete;
 
 std::vector<std::vector<float>> AudioFramer::process(const std::vector<float>& pcm_data) {
     return pImpl->process(pcm_data);

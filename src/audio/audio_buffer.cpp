@@ -1,8 +1,9 @@
 #include <mutex>
 #include <condition_variable>
-#include <iostream>
+#include <stdexcept>
 #include <algorithm>
-#include <cstring> // for memcpy
+#include <utility>
+#include <chrono>
 
 #include "audio/audio_buffer.h"
 
@@ -23,9 +24,10 @@ struct AudioBuffer::Impl {
     std::condition_variable not_empty_cv; // 信号量：通知有数据了
     std::condition_variable not_full_cv;  // 信号量：通知有空位了
 
-    WarningCallback warning_cb; // 告警回调
+    std::shared_ptr<const WarningCallback> warning_cb;
 
     Impl(size_t cap) : capacity(cap) {
+        if (!capacity) throw std::invalid_argument("AudioBuffer capacity must be positive");
         buffer.resize(capacity, 0.0f);
     }
 
@@ -67,66 +69,42 @@ struct AudioBuffer::Impl {
     }
 
     size_t push(const std::vector<float>& data, BufferOverflowStrategy strategy) {
-        // 保护共享资源：current_size, write_pos, read_pos
+        if (data.empty()) return 0;
+        const size_t length = std::min(data.size(), capacity);
+        const size_t truncated = data.size() - length;
+        size_t lost = 0;
+        size_t written = length;
+
         std::unique_lock<std::mutex> lock(mtx);
-        
-        size_t input_len = data.size();
-        
-        // 当输入数据比整个缓冲区还大
-        if (input_len > capacity) {
-            if (warning_cb) {
-                warning_cb(1.0f, input_len - capacity);
-            }
-            // 只取最后一段能装下的
-            input_len = capacity; 
-        }
-
-        // 检查剩余空间
-        size_t free_space = capacity - current_size;
-
-        if (input_len > free_space) {
-            // 发生溢出 (Overflow)
+        const size_t available = capacity - current_size;
+        if (length > available) {
             if (strategy == BufferOverflowStrategy::Drop) {
-                // 丢弃新数据
-                if (warning_cb) {
-                    warning_cb((float)current_size/capacity, input_len);
-                }
-                return 0; 
-            }
-            else if (strategy == BufferOverflowStrategy::Overwrite) {
-                // 覆盖旧数据
-                size_t needed = input_len - free_space;
-                
-                // 强制移动读指针 (相当于丢弃了最老的数据)
-                read_pos = (read_pos + needed) % capacity;
-                current_size -= needed; // 腾出空间
-                
-                if (warning_cb) {
-                    warning_cb(1.0f, needed);
-                }
-            }
-            else if (strategy == BufferOverflowStrategy::Block) {
-                // 阻塞等待
-                // wait 会释放锁，并休眠，直到被 notify 唤醒且条件满足
-                not_full_cv.wait(lock, [&]{ 
-                    return (capacity - current_size) >= input_len; 
-                });
-                // 醒来后，自动重新持有锁，继续执行
+                lost = length;
+                written = 0;
+            } else if (strategy == BufferOverflowStrategy::Overwrite) {
+                lost = length - available;
+                read_pos = (read_pos + lost) % capacity;
+                current_size -= lost;
+            } else {
+                not_full_cv.wait(lock, [&] { return capacity - current_size >= length; });
             }
         }
 
-        // 写入 
-        // 如果输入数据过大被截断，取后半部分
-        size_t start_offset = data.size() - input_len;
-        write_internal(data.data() + start_offset, input_len);
+        if (written) write_internal(data.data() + truncated, written);
+        const auto cb = (truncated || lost) ? warning_cb : nullptr;
+        const float fill = static_cast<float>(current_size) / static_cast<float>(capacity);
+        lock.unlock();
 
-        // 唤醒正在等待数据的消费者
-        not_empty_cv.notify_one();
-        
-        return input_len;
+        // 不同等待者可能请求不同长度。唤醒所有符合条件的消费者。
+        if (written) not_empty_cv.notify_all();
+        // 保留一次截断、一次溢出两种告警，允许回调重新查询缓冲区。
+        if (cb && truncated) (*cb)(1.0f, truncated);
+        if (cb && lost) (*cb)(fill, lost);
+        return written;
     }
 
     bool pull(std::vector<float>& out_data, size_t min_samples, int timeout_ms) {
+        if (min_samples > capacity) return false;
         std::unique_lock<std::mutex> lock(mtx);
 
         // 等待条件：当前有效数据量 >= 期望读取量
@@ -150,7 +128,8 @@ struct AudioBuffer::Impl {
             read_internal(out_data, min_samples);
             
             // 唤醒正在等待空间的生产者 (如果是 Block 策略)
-            not_full_cv.notify_one();
+            lock.unlock();
+            not_full_cv.notify_all();
             return true;
         } else {
             return false; // 超时或数据不足
@@ -173,8 +152,9 @@ bool AudioBuffer::pull(std::vector<float>& out_data, size_t min_samples, int tim
 }
 
 void AudioBuffer::setWarningCallback(WarningCallback cb) {
+    auto next = cb ? std::make_shared<const WarningCallback>(std::move(cb)) : nullptr;
     std::lock_guard<std::mutex> lock(pImpl->mtx);
-    pImpl->warning_cb = cb;
+    pImpl->warning_cb.swap(next);
 }
 
 size_t AudioBuffer::size() const {
@@ -193,10 +173,13 @@ float AudioBuffer::occupancy() const {
 }
 
 void AudioBuffer::clear() {
-    std::lock_guard<std::mutex> lock(pImpl->mtx);
-    pImpl->read_pos = 0;
-    pImpl->write_pos = 0;
-    pImpl->current_size = 0;
+    {
+        std::lock_guard<std::mutex> lock(pImpl->mtx);
+        pImpl->read_pos = 0;
+        pImpl->write_pos = 0;
+        pImpl->current_size = 0;
+    }
+    pImpl->not_full_cv.notify_all();
 }
 
 } // namespace Audio
