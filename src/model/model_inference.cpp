@@ -58,24 +58,14 @@ struct ModelInference::Impl {
             return -1;
         }
 
-        auto start = std::chrono::high_resolution_clock::now();
+        auto start = std::chrono::steady_clock::now();
 
         ret = ex.extract("out0", out);
 
-        auto end = std::chrono::high_resolution_clock::now();
+        auto end = std::chrono::steady_clock::now();
         last_latency = std::chrono::duration<float, std::milli>(end - start).count();
-        ++latency_stats.sample_count;
-        latency_stats.total_ms += last_latency;
-        if (latency_stats.sample_count == 1) {
-            latency_stats.min_ms = last_latency;
-            latency_stats.max_ms = last_latency;
-        } else {
-            latency_stats.min_ms = std::min(latency_stats.min_ms, last_latency);
-            latency_stats.max_ms = std::max(latency_stats.max_ms, last_latency);
-        }
-
         if (ret != 0) {
-            std::cerr << "[Inference] Error extracting output 'pred' (code " << ret << ")" << std::endl;
+            std::cerr << "[Inference] Error extracting output 'out0' (code " << ret << ")" << std::endl;
             return -1;
         }
 
@@ -85,8 +75,19 @@ struct ModelInference::Impl {
         }
 
         if (out.w != 96 || out.h != 96 || out.c != 3) {
-            std::cerr << "[Inference] Warning: Unexpected output shape "
+            std::cerr << "[Inference] Error: Unexpected output shape "
                       << out.w << "x" << out.h << "x" << out.c << std::endl;
+            return -1;
+        }
+
+        ++latency_stats.sample_count;
+        latency_stats.total_ms += last_latency;
+        if (latency_stats.sample_count == 1) {
+            latency_stats.min_ms = last_latency;
+            latency_stats.max_ms = last_latency;
+        } else {
+            latency_stats.min_ms = std::min(latency_stats.min_ms, last_latency);
+            latency_stats.max_ms = std::max(latency_stats.max_ms, last_latency);
         }
 
         return 0;

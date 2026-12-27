@@ -39,7 +39,9 @@ public:
     /**
      * @brief 异步加载模型 ，非阻塞，适合 UI 线程调用
      * @param model_path .param 文件路径
-     * @param callback 加载完成后的回调
+     * @param callback 工作线程上的回调，必须在返回前保持对象存活，不可抛出异常。
+     * 回调中针对同一对象的 load 会返回 false，loadAsync 会被忽略。
+     * 从单个控制线程发起加载。已借出的网络指针仅在下一次加载或对象析构前有效。
      */
     void loadAsync(const std::string& model_path, LoadCallback callback);
 

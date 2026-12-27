@@ -3,14 +3,19 @@
 #include <string>
 #include <thread>
 #include <chrono>
-#include <fstream>
+#include <atomic>
+#include <cerrno>
+#include <filesystem>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <iomanip>
 
 #include <opencv2/opencv.hpp>
-#include <portaudio.h>
+#include "audio/audio_loader.h"
 
 #include "core/pipeline.h"
 #include "audio/audio_process.h"
@@ -21,8 +26,8 @@ using namespace DigitalHuman::Audio;
 
 // 计时器辅助类
 struct Timer {
-    std::chrono::steady_clock::time_point start;
     std::string name;
+    std::chrono::steady_clock::time_point start;
 
     Timer(std::string n) : name(n), start(std::chrono::steady_clock::now()) {
     }
@@ -34,38 +39,49 @@ struct Timer {
     }
 };
 
-std::vector<float> parseWavToFloat(const std::string& filepath) {
-    Timer t("音频解析 (WAV -> Float)");
-    std::ifstream file(filepath, std::ios::binary);
+namespace {
+namespace fs = std::filesystem;
 
-    if (!file.is_open()) {
-        std::cerr << "无法打开音频文件: " << filepath << std::endl;
-        return {};
+struct TemporaryVideo {
+    fs::path dir;
+    TemporaryVideo() {
+        std::string pattern = (fs::temp_directory_path() / "digital-human-XXXXXX").string();
+        if (mkdtemp(pattern.data())) dir = pattern;
     }
-
-    // 简单跳过 WAV header，适用于标准 PCM WAV
-    file.seekg(44, std::ios::beg);
-    std::vector<int16_t> pcm16;
-    int16_t sample = 0;
-
-    while (file.read(reinterpret_cast<char*>(&sample), sizeof(int16_t))) {
-        pcm16.push_back(sample);
+    ~TemporaryVideo() {
+        std::error_code ignored;
+        if (!dir.empty()) {
+            fs::remove(dir / "silent.avi", ignored);
+            fs::remove(dir, ignored);
+        }
     }
+};
 
-    std::vector<float> pcm_float(pcm16.size());
-    for (size_t i = 0; i < pcm16.size(); ++i) {
-        pcm_float[i] = static_cast<float>(pcm16[i]) / 32768.0f;
-    }
-
-    t.stop();
-    return pcm_float;
+bool merge(const std::string& silent, const std::string& audio, const std::string& output) {
+    std::vector<std::string> args{
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", silent,
+        "-i", fs::absolute(audio).string(), "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+        fs::absolute(output).string()
+    };
+    std::vector<char*> argv;
+    for (auto& arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    pid_t pid;
+    if (posix_spawnp(&pid, argv.front(), nullptr, nullptr, argv.data(), environ) != 0) return false;
+    int status = 0;
+    pid_t result;
+    do { result = waitpid(pid, &status, 0); } while (result < 0 && errno == EINTR);
+    return result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+           fs::is_regular_file(output) && fs::file_size(output) > 0;
 }
+} // namespace
 
 int main(int argc, char** argv) {
     std::cout << "========== Digital Human 诊断与推理引擎 ==========\n" << std::endl;
 
     if (argc < 4) {
-        std::cout << "用法: ./bin/digital-human-app <图片> <音频> <输出.mp4> [模型目录]\n";
+        std::cout << "用法: ./bin/digital_human_app <图片> <音频> <输出.mp4> [模型目录]\n";
         return -1;
     }
 
@@ -74,6 +90,14 @@ int main(int argc, char** argv) {
     const std::string video_output = argv[3];
     // 因为在 build 下运行，默认上一级目录寻找 models
     const std::string model_dir    = (argc >= 5) ? argv[4] : "../models"; 
+
+    std::vector<int16_t> pcm;
+    Timer decode_timer("音频解析");
+    if (!AudioLoader(16000).load(audio_input, pcm) || pcm.size() < 800) {
+        std::cerr << "需要至少 50 ms 的可解码音频" << std::endl;
+        return 2;
+    }
+    decode_timer.stop();
 
     // 1. 加载图片并进行人脸诊断
     cv::Mat base_face = cv::imread(face_path);
@@ -89,7 +113,8 @@ int main(int argc, char** argv) {
         std::string landmark_model = model_dir + "/shape_predictor_68_face_landmarks.dat";
 
         if (!detector.loadLandmarkModel(landmark_model)) {
-            std::cerr << "警告: 无法加载关键点模型: " << landmark_model << std::endl;
+            std::cerr << "无法加载关键点模型: " << landmark_model << std::endl;
+            return 2;
         } else {
             auto rects = detector.detect(base_face);
 
@@ -98,25 +123,16 @@ int main(int argc, char** argv) {
                 return -1;
             }
 
-            cv::Mat debug_img = base_face.clone();
-            auto landmarks = detector.getLandmarks(base_face, rects[0]);
-            
-            // 绘制诊断信息
-            cv::rectangle(debug_img, rects[0], cv::Scalar(0, 255, 0), 2);
-            for (int i = 0; i < landmarks.size(); ++i) {
-                // 嘴部点 (48-67) 用红色高亮，其他用绿色
-                cv::Scalar color = (i >= 48 && i <= 67) ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0);
-                cv::circle(debug_img, landmarks[i], 2, color, -1);
-
-                if (i == 48 || i == 54 || i == 51 || i == 57) {
-                    cv::putText(debug_img, std::to_string(i), landmarks[i], cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(255, 255, 255));
+            if (const char* debug = std::getenv("DH_DEBUG_IMAGES"); debug && std::string(debug) == "1") {
+                cv::Mat diagnostic = base_face.clone();
+                cv::rectangle(diagnostic, rects[0], cv::Scalar(0, 255, 0), 2);
+                auto landmarks = detector.getLandmarks(base_face, rects[0]);
+                for (size_t i = 0; i < landmarks.size(); ++i) {
+                    auto color = i >= 48 ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0);
+                    cv::circle(diagnostic, landmarks[i], 2, color, -1);
                 }
+                cv::imwrite("debug_face_detection.jpg", diagnostic);
             }
-
-            // 直接存放在当前工作目录 
-            std::string debug_path = "debug_face_detection.jpg";
-            cv::imwrite(debug_path, debug_img);
-            std::cout << "[Success] 诊断图已生成: " << debug_path << " (请检查红色点是否准确覆盖嘴唇)" << std::endl;
         }
     }
 
@@ -128,8 +144,9 @@ int main(int argc, char** argv) {
         pipeline.setStaticFaceCacheEnabled(std::string(cache_env) != "0");
     }
     
-    // 使用 avi 格式，并直接存放在当前工作目录 (build 目录下)
-    const std::string temp_silent_video = "temp_silent.avi";
+    TemporaryVideo temp;
+    if (temp.dir.empty()) return 2;
+    const auto temp_silent_video = (temp.dir / "silent.avi").string();
 
     if (!pipeline.start(model_dir, true, temp_silent_video)) {
         std::cerr << "无法启动 Pipeline" << std::endl;
@@ -137,89 +154,64 @@ int main(int argc, char** argv) {
     }
 
     // 3. 配置音频处理
+    std::atomic<size_t> submitted{0};
     AudioProcessor audio_processor([&](double pts_ms, std::vector<float> mel_features) {
         InferenceTask task;
         task.pts_ms = pts_ms;
         task.audio_feature = std::move(mel_features);
         task.base_face = base_face;   // 静态图片采用浅拷贝就行
-        pipeline.pushTask(task);
+        if (pipeline.pushTask(task)) ++submitted;
     }, 16000);
 
     audio_processor.start();
 
-    // 4. 读取音频并推送数据
-    std::vector<float> full_pcm_data = parseWavToFloat(audio_input);
-
-    if (!full_pcm_data.empty()) {
-        const int CHUNK_SIZE = 512;
-        const int AUDIO_SAMPLE_RATE = 16000;
-
-        double current_pts = 0.0;
-
-        for (size_t i = 0; i < full_pcm_data.size(); i += CHUNK_SIZE) {
-            size_t end = std::min(i + CHUNK_SIZE, full_pcm_data.size());
-
-            std::vector<float> chunk(
-                full_pcm_data.begin() + i,
-                full_pcm_data.begin() + end
-            );
-
-            audio_processor.pushRawAudio(chunk, current_pts);
-
-            current_pts +=
-                (static_cast<double>(chunk.size()) / AUDIO_SAMPLE_RATE) * 1000.0;
-        }
+    // 4. Feed decoded mono PCM in 32 ms blocks. PTS is derived from the sample index.
+    constexpr size_t chunk_size = 512;
+    std::vector<float> chunk;
+    for (size_t i = 0; i < pcm.size(); i += chunk_size) {
+        chunk.resize(std::min(chunk_size, pcm.size() - i));
+        for (size_t j = 0; j < chunk.size(); ++j) chunk[j] = pcm[i + j] / 32768.0f;
+        audio_processor.pushRawAudio(chunk, static_cast<double>(i) / 16.0);
     }
-
-    // 通知 AudioProcessor 音频已经全部推送完毕。
-    // 这样 audio_process.cpp 才会执行 flushRemainingVideoFrames()，
-    // 对尾部不足 16 帧 Mel 的部分做 padding，补齐最后 3 帧。
     audio_processor.markInputFinished();
 
     // 5. 循环监控进度
     std::cout << "\n[System] 正在执行 AI 推理..." << std::endl;
 
     while (pipeline.isHealthy()) {
-        size_t t_size = pipeline.getTaskQueueSize();
-        size_t r_size = pipeline.getRenderQueueSize();
-        bool drained = audio_processor.isDrained();
+        // Once drained is observed, no more audio callbacks can enqueue tasks.
+        const bool drained = audio_processor.isDrained();
+        const size_t t_size = pipeline.getTaskQueueSize();
+        const size_t r_size = pipeline.getRenderQueueSize();
 
         std::cout << "\r[Progress] 推理中: " << std::setw(3) << t_size 
                   << " | 渲染中: " << std::setw(3) << r_size 
                   << " | 音频完毕: " << (drained ? "是" : "否") << "    " << std::flush;
 
         if (t_size == 0 && r_size == 0 && drained) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            break;
+            break; // stop() joins in-flight inference before draining the renderer.
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
-    pipeline_timer.stop();
-
     audio_processor.stop();
     pipeline.stop();
-
-    // 6. 最终合并
-    std::cout << "\n[Step 3] 正在合并音视频..." << std::endl;
-    Timer merge_timer("FFmpeg 音视频合并");
-    
-    // 使用 libx264 编码，确保最终视频兼容性，不报绿屏
-    const std::string ffmpeg_cmd =
-        "ffmpeg -y -i \"" + temp_silent_video + "\" -i \"" + audio_input +
-        "\" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest \"" +
-        video_output + "\" > /dev/null 2>&1";
-    
-    int ret = std::system(ffmpeg_cmd.c_str());
-    merge_timer.stop();
-
-    if (ret == 0) {
-        // 安全清理产生的临时 AVI 文件
-        std::remove(temp_silent_video.c_str());
-        std::cout << "\n\033[32m[DONE] 运行成功！请查看: " << video_output << "\033[0m\n" << std::endl;
-    } else {
-        std::cerr << "\n\033[31m[ERROR] 合并失败，请检查是否安装了 ffmpeg\033[0m\n" << std::endl;
+    pipeline_timer.stop();
+    const size_t inferred = pipeline.successfulFrames();
+    const size_t expected = (pcm.size() + 639) / 640; // ceil(samples / (16 kHz / 25 fps))
+    std::cout << "\n[Pipeline] submitted=" << submitted.load() << " inferred=" << inferred << std::endl;
+    if (inferred != expected || submitted.load() != expected || !fs::is_regular_file(temp_silent_video)) {
+        std::cerr << "离线帧数或临时视频异常，预期 " << expected << " 帧" << std::endl;
+        return 3;
     }
 
+    Timer merge_timer("FFmpeg 音视频合并");
+    const bool merged = merge(temp_silent_video, audio_input, video_output);
+    merge_timer.stop();
+    if (!merged) {
+        std::cerr << "[ERROR] 合并失败，请检查输出路径、FFmpeg 与编码器" << std::endl;
+        return 4;
+    }
+    std::cout << "[DONE] " << video_output << std::endl;
     return 0;
 }

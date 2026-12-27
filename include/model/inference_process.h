@@ -51,6 +51,8 @@ public:
      * @param use_gpu 是否开启 vulkan 加速
      */
     bool initWav2Lip(ncnn::Net* net, bool use_gpu = false);
+    bool initWav2Lip(ncnn::Net* net, bool use_gpu, const std::string& model_dir);
+    std::size_t successfulFrames() const;
 
     /**
      * @brief 绑定并初始化 MuseTalk 引擎

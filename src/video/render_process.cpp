@@ -40,6 +40,7 @@ struct RenderProcessor::Impl {
             return true;
         }
 
+        if (worker_thread_.joinable()) stop(false);
         is_headless_.store(headless);
         output_video_path_ = output_video_path;
         is_offline_mode_ = !output_video_path_.empty();
@@ -62,11 +63,9 @@ struct RenderProcessor::Impl {
     }
 
     void stop(bool flush) {
-        if (!is_running_.exchange(false)) {
-            return;
-        }
-
+        if (!worker_thread_.joinable()) return;
         flush_on_exit_.store(flush);
+        is_running_.store(false);
         render_queue_.shutdown();
 
         if (worker_thread_.joinable()) {
@@ -135,12 +134,10 @@ struct RenderProcessor::Impl {
                 break;
             }
 
-            auto frame_opt = render_queue_.pop(20);
-            if (!frame_opt.has_value()) {
-                if (!is_running_.load()) {
-                    break;
-                }
-                continue;
+            // shutdown() wakes pop(0) and preserves queued frames for flush.
+            auto frame_opt = render_queue_.pop(0);
+            if (!frame_opt.has_value() || (!is_running_.load() && !flush_on_exit_.load())) {
+                break;
             }
 
             VideoFrame frame = std::move(frame_opt.value());
@@ -186,6 +183,9 @@ struct RenderProcessor::Impl {
                     if (!video_writer_.open(output_video_path_, codec, 25.0,
                                             cv::Size(final_display.cols, final_display.rows))) {
                         std::cerr << "[Render] Error: 无法打开输出视频文件: " << output_video_path_ << std::endl;
+                        is_running_.store(false);
+                        render_queue_.shutdown();
+                        break;
                     }
                 }
                 if (video_writer_.isOpened()) {
@@ -203,6 +203,7 @@ struct RenderProcessor::Impl {
                     // ESC 退出渲染线程
                     if (key == 27) {
                         is_running_.store(false);
+                        render_queue_.shutdown();
                         break;
                     }
                 } catch (...) {

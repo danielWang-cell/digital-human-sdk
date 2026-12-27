@@ -24,7 +24,7 @@ public:
      *         将图像处理为 [1, 6, 96, 96] 的 Tensor，包含 Reference 和 Masked 两部分
      * @param image 原始图像 ，OpenCV BGR
      * @param mouth_roi 嘴部区域 ，用于生成下半脸 Mask
-     * @return ncnn::Mat 6通道张量，值域 [-1.0, 1.0]
+     * @return ncnn::Mat 6通道张量，值域 [0.0, 1.0]（8 位 BGR 输入）
      */
     ncnn::Mat processImage(const cv::Mat& image, const cv::Rect& mouth_roi);
 

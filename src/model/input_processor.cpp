@@ -15,7 +15,7 @@ struct InputProcessor::Impl {
     const int MEL_W = 16;
 
     ncnn::Mat processImage(const cv::Mat& image, const cv::Rect& mouth_roi) {
-        if (image.empty()) {
+        if (image.empty() || image.channels() != 3) {
             return ncnn::Mat();
         }
 

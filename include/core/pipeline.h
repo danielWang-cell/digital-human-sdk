@@ -45,6 +45,8 @@ public:
     // 获取队列当前积压量，用于外部判断后台渲染是否结束
     size_t getTaskQueueSize() const;
     size_t getRenderQueueSize() const;
+    // Number of frames actually synthesized since start(). Remains available after stop().
+    size_t successfulFrames() const;
 
     // 对静态图片，只检测一次人脸，后续缓存复用就行
     void setStaticFaceCacheEnabled(bool enabled);

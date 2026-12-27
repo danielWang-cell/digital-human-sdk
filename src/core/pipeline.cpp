@@ -136,7 +136,7 @@ struct Pipeline::Impl {
         inference_engine_->setInferenceThreads(config_.inference_threads);
         inference_engine_->setInferenceOptions(config_.use_vulkan, config_.use_fp16, config_.light_mode);
         inference_engine_->setSharpening(config_.enable_sharpen, config_.sharpen_strength);
-        if (!inference_engine_->initWav2Lip(&wav2lip_net_, false)) {
+        if (!inference_engine_->initWav2Lip(&wav2lip_net_, false, model_dir)) {
             triggerEmergencyStop("InferenceProcessor 初始化失败。");
             return false;
         }
@@ -240,7 +240,7 @@ struct Pipeline::Impl {
     }
 
     bool isHealthy() const {
-        return is_running_.load() && !has_error_.load();
+        return is_running_.load() && !has_error_.load() && !render_queue_.isShutdown();
     }
 
     // 设置人脸缓存配置函数
@@ -340,6 +340,10 @@ size_t Pipeline::getTaskQueueSize() const {
 
 size_t Pipeline::getRenderQueueSize() const {
     return pImpl->getRenderQueueSize();
+}
+
+size_t Pipeline::successfulFrames() const {
+    return pImpl->inference_engine_->successfulFrames();
 }
 
 void Pipeline::setStaticFaceCacheEnabled(bool enabled) {

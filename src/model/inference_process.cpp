@@ -297,6 +297,8 @@ struct InferenceProcessor::Impl {
     // 静态图片离线测试先默认开启
     bool static_face_cache_enabled_ = true;
     StaticFaceCache static_cache_;
+    std::atomic<size_t> successful_frames_{0};
+    unsigned cache_hit_log_count = 0;
 
     InferenceModelType current_model_type_ = InferenceModelType::Wav2Lip;
     std::thread worker_thread_;
@@ -341,7 +343,7 @@ struct InferenceProcessor::Impl {
         return candidates;
     }
 
-    bool initWav2Lip(ncnn::Net* net, bool use_gpu) {
+    bool initWav2Lip(ncnn::Net* net, bool use_gpu, const std::string& model_dir = {}) {
         if (!net) {
             return false;
         }
@@ -349,7 +351,11 @@ struct InferenceProcessor::Impl {
         wav2lip_engine_->bindModel(net);
 
         dlib_ready_ = false;
-        for (const auto& candidate : buildLandmarkCandidates()) {
+        auto paths = buildLandmarkCandidates();
+        if (!model_dir.empty()) {
+            paths.insert(paths.begin(), fs::path(model_dir) / "shape_predictor_68_face_landmarks.dat");
+        }
+        for (const auto& candidate : paths) {
             try {
                 std::cout << "[InferenceProcessor] try landmark path: "
                         << candidate.string() << std::endl;
@@ -370,7 +376,8 @@ struct InferenceProcessor::Impl {
         }
 
         if (!dlib_ready_) {
-            std::cerr << "[InferenceProcessor] Warning: 无法加载 Dlib 模型，回退到人脸框裁剪。" << std::endl;
+            std::cerr << "[InferenceProcessor] Missing dlib 68-point predictor" << std::endl;
+            return false;
         }
 
         InferenceConfig config;
@@ -518,7 +525,7 @@ struct InferenceProcessor::Impl {
         cache.valid = true;
         cache.frame_size = frame.size();
         cache.frame_type = frame.type();
-        cache.base_face = frame.clone();
+        cache.base_face = frame; // Retain the immutable, OpenCV-owned input for identity checks.
         cache.raw_rect = raw_rect;
         cache.M = M.clone();
         cache.M_inv = M_inv.clone();
@@ -565,12 +572,12 @@ struct InferenceProcessor::Impl {
         }
 
         // 静态模式
-        if (static_cache_.valid &&
+        if (static_cache_.valid && frame.u && static_cache_.base_face.data == frame.data &&
+            static_cache_.base_face.step[0] == frame.step[0] &&
             static_cache_.frame_size == frame.size() &&
             static_cache_.frame_type == frame.type()) {
             const auto cache_hit_start = std::chrono::steady_clock::now();
             out_cache = static_cache_;
-            static int cache_hit_log_count = 0;
             if (cache_hit_log_count++ < 3) {
                 const auto cache_hit_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - cache_hit_start).count();
@@ -592,7 +599,9 @@ struct InferenceProcessor::Impl {
     }
 
     void processLoop() {
-        Core::FaceMaskGenerator face_mask_generator; // 实例化掩码生成器
+        const char* env = std::getenv("DH_DEBUG_IMAGES");
+        const bool debug_images = env && std::string(env) == "1";
+        size_t mouth_debug_idx = 0;
 
         while (is_running_.load(std::memory_order_acquire)) {
             auto task_opt = input_queue_.pop(50);
@@ -604,8 +613,6 @@ struct InferenceProcessor::Impl {
             if (task.base_face.empty() || task.audio_feature.size() != 1280) {
                 continue;
             }
-
-            cv::Mat final_image = task.base_face.clone();
 
             if (current_model_type_ == InferenceModelType::Wav2Lip) {
                 cv::Mat final_out = task.base_face.clone();
@@ -692,12 +699,11 @@ struct InferenceProcessor::Impl {
                             restored_mask
                         );
 
-                    #if 1
+                        ++successful_frames_;
                         // 6. 调试图：用于确认 mask 是否过大、是否触碰下巴。
                         // 保存目录为当前运行目录下的 tmp，例如 /workspace/build/tmp。
-                        static int mouth_debug_idx = 0;
 
-                        if (mouth_debug_idx % 25 == 0) {
+                        if (debug_images && mouth_debug_idx % 25 == 0) {
                             const std::string debug_dir = getMouthDebugDir();
 
                             const std::string idx_str = std::to_string(mouth_debug_idx);
@@ -732,7 +738,6 @@ struct InferenceProcessor::Impl {
                         }
 
                         ++mouth_debug_idx;
-                    #endif
                     }
                 }
                 Video::VideoFrame out_frame;
@@ -762,6 +767,9 @@ struct InferenceProcessor::Impl {
         if (is_running_.load()) {
             return true;
         }
+        clearStaticFaceCache();
+        successful_frames_.store(0);
+        cache_hit_log_count = 0;
         is_running_.store(true);
         worker_thread_ = std::thread(&Impl::processLoop, this);
         return true;
@@ -785,6 +793,14 @@ InferenceProcessor::~InferenceProcessor() = default;
 
 bool InferenceProcessor::initWav2Lip(ncnn::Net* net, bool use_gpu) {
     return pImpl->initWav2Lip(net, use_gpu);
+}
+
+bool InferenceProcessor::initWav2Lip(ncnn::Net* net, bool use_gpu, const std::string& model_dir) {
+    return pImpl->initWav2Lip(net, use_gpu, model_dir);
+}
+
+std::size_t InferenceProcessor::successfulFrames() const {
+    return pImpl->successful_frames_.load();
 }
 
 bool InferenceProcessor::initMuseTalk(const std::string& model_dir) {

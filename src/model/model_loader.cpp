@@ -1,6 +1,7 @@
 #include <iostream>
 #include <chrono>
 #include <thread>
+#include <atomic>
 #include <filesystem>
 #include <ncnn/net.h>
 
@@ -12,11 +13,16 @@ namespace DigitalHuman {
 namespace Model {
 
 struct ModelLoader::Impl {
+    inline static thread_local Impl* callback_owner = nullptr;
     ncnn::Net net;
-    bool is_loaded = false;
+    std::atomic<bool> is_loaded{false};
 
     // 用于异步加载的线程
     std::thread loading_thread;
+
+    ~Impl() {
+        if (loading_thread.joinable()) loading_thread.join();
+    }
 
     // 模型预热
     void perform_warmup() {
@@ -55,6 +61,7 @@ struct ModelLoader::Impl {
     bool load_internal(const std::string& param_path, bool use_gpu, float& cost_ms) {
         auto start_time = std::chrono::high_resolution_clock::now();
 
+        is_loaded.store(false);
         // 检查文件有效性
         if (!fs::exists(param_path)) {
             std::cerr << "[ModelLoader] Error: Param file not found: " << param_path << std::endl;
@@ -107,19 +114,15 @@ struct ModelLoader::Impl {
 
 ModelLoader::ModelLoader() : pImpl(std::make_unique<Impl>()){}
 
-ModelLoader::~ModelLoader() {
-    if (pImpl->loading_thread.joinable()) {
-        pImpl->loading_thread.join();
-    }
-
-    pImpl->net.clear();
-}
+ModelLoader::~ModelLoader() = default;
 
 ModelLoader::ModelLoader(ModelLoader&&) noexcept = default;
 ModelLoader& ModelLoader::operator=(ModelLoader&&) noexcept = default;
 
 // 模型加载函数
 bool ModelLoader::load(const std::string& model_path, bool use_gpu) {
+    if (Impl::callback_owner == pImpl.get()) return false;
+    if (pImpl->loading_thread.joinable()) pImpl->loading_thread.join();
     float cost = 0;
     bool success = pImpl->load_internal(model_path, use_gpu, cost);
     if (success) {
@@ -131,24 +134,28 @@ bool ModelLoader::load(const std::string& model_path, bool use_gpu) {
 
 // 异步加载
 void ModelLoader::loadAsync(const std::string& model_path, LoadCallback callback) {
+    if (Impl::callback_owner == pImpl.get()) return;
     // 如果之前还有线程在跑，先回收
     if (pImpl->loading_thread.joinable()) {
         pImpl->loading_thread.join();
     }
 
     // 启动新线程
-    pImpl->loading_thread = std::thread([this, model_path, callback]() {
+    pImpl->is_loaded.store(false);
+    pImpl->loading_thread = std::thread([state = pImpl.get(), model_path, callback]() {
         float cost = 0;
-        bool success = this->pImpl->load_internal(model_path, false, cost);
+        bool success = state->load_internal(model_path, false, cost);
 
+        Impl::callback_owner = state;
         if (success) {
             std::cout << "[ModelLoader] Async Load Success. Cost: " << cost << " ms" << std::endl;
             if (callback) {
-                callback(&this->pImpl->net, cost);
+                callback(&state->net, cost);
             } 
-        } else {
+        } else if (callback) {
             callback(nullptr, 0);
         }
+        Impl::callback_owner = nullptr;
     });
 }
 
